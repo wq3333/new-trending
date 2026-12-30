@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - version.txt
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Read version and release notes
+        id: version
+        shell: pwsh
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $lines = @(Get-Content -LiteralPath 'version.txt' -Encoding UTF8)
+          $version = if ($lines.Count -gt 0) { ([string]$lines[0]).Trim().TrimStart([char]0xFEFF) } else { '' }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "version.txt first line is not a valid version (expected x.y.z): '$version'"
+          }
+
+          $notes = [System.Collections.Generic.List[string]]::new()
+          for ($i = 1; $i -lt $lines.Count; $i++) {
+            $line = ([string]$lines[$i]).TrimEnd()
+            if ($line.Trim() -match '^\d+\.\d+\.\d+$') { break }
+            $notes.Add($line)
+          }
+          while ($notes.Count -gt 0 -and [string]::IsNullOrWhiteSpace($notes[0])) { $notes.RemoveAt(0) }
+          while ($notes.Count -gt 0 -and [string]::IsNullOrWhiteSpace($notes[$notes.Count - 1])) { $notes.RemoveAt($notes.Count - 1) }
+          $notesText = ($notes -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($notesText)) { $notesText = "Release $version" }
+
+          $previousVersion = ''
+          if ($env:BEFORE_SHA -and $env:BEFORE_SHA -notmatch '^0+$') {
+            $previousLines = & git show "$($env:BEFORE_SHA):version.txt" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $previousLines) {
+              $previousVersion = ([string]($previousLines | Select-Object -First 1)).Trim().TrimStart([char]0xFEFF)
+            }
+          }
+
+          $changed = ($previousVersion -ine $version)
+          Set-Content -LiteralPath 'release-notes.md' -Value $notesText -Encoding UTF8
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "previous_version=$previousVersion" >> $env:GITHUB_OUTPUT
+          "changed=$($changed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "Current version: $version; previous version: $previousVersion; changed: $changed"
+
+      - name: Check existing release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v${{ steps.version.outputs.version }}"
+          $found = & git ls-remote --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to query remote tags.' }
+          $exists = -not [string]::IsNullOrWhiteSpace(($found -join ''))
+          "exists=$($exists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "Tag $tag already exists: $exists"
+
+      - name: Setup Node.js
+        if: steps.version.outputs.changed == 'true' && steps.tag.outputs.exists != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: src/frontend/package-lock.json
+
+      - name: Setup .NET
+        if: steps.version.outputs.changed == 'true' && steps.tag.outputs.exists != 'true'
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish Windows package
+        if: steps.version.outputs.changed == 'true' && steps.tag.outputs.exists != 'true'
+        shell: cmd
+        run: call src\scripts\windows\publish.bat --no-pause
+
+      - name: Create release archive
+        id: package
+        if: steps.version.outputs.changed == 'true' && steps.tag.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $archive = "NewTrending-v$version-win-x64.zip"
+          Compress-Archive -Path 'publish\windows\*' -DestinationPath $archive -CompressionLevel Optimal -Force
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          Write-Host "Created $archive"
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.changed == 'true' && steps.tag.outputs.exists != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v${{ steps.version.outputs.version }}"
+          $archive = '${{ steps.package.outputs.archive }}'
+          & gh release create $tag $archive `
+            --repo '${{ github.repository }}' `
+            --target "$env:GITHUB_SHA" `
+            --title "NewTrending $tag" `
+            --notes-file 'release-notes.md'
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          "### Released $tag`n`nAsset: ``$archive``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
