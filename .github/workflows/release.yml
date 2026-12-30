@@ -47,8 +47,10 @@ jobs:
 
           $previousVersion = ''
           if ($env:BEFORE_SHA -and $env:BEFORE_SHA -notmatch '^0+$') {
-            $previousLines = & git show "$($env:BEFORE_SHA):version.txt" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $previousLines) {
+            # 通过 cmd 重定向 stderr：version.txt 首次提交时 git show 会失败，这里静默处理。
+            $previousLines = & cmd.exe /d /c "git show `"$($env:BEFORE_SHA):version.txt`" 2>nul"
+            $showExitCode = $LASTEXITCODE
+            if ($showExitCode -eq 0 -and $previousLines) {
               $previousVersion = ([string]($previousLines | Select-Object -First 1)).Trim().TrimStart([char]0xFEFF)
             }
           }
@@ -60,6 +62,10 @@ jobs:
           "previous_version=$previousVersion" >> $env:GITHUB_OUTPUT
           "changed=$($changed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           Write-Host "Current version: $version; previous version: $previousVersion; changed: $changed"
+
+          # 首次添加 version.txt 时 git show 会失败，$LASTEXITCODE 非 0；GitHub Actions 的 pwsh 包装器会用它作为步骤退出码。
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Check existing release tag
         id: tag
